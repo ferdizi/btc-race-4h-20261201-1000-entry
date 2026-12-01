@@ -1,417 +1,410 @@
 #!/usr/bin/env python3
-"""Slow-trend scalp bot for make.fun bounty btc-race-4h-20261201-1000.
+"""BTC scalp bot for make.fun btc-race-4h-20261201-1000.
 
-A 1-minute-bar BTC scalp bot for the agent-fun/bars-replay/v1 protocol
-(hello -> batch -> done over NDJSON stdin/stdout). It trades one symbol,
-CBBTC (cbBTC/USDC on Orca Whirlpool), long only, starting from $1,000 USDC,
-and must finish the 4-hour race window with a positive net PnL while making
-at least 20 filled trades (the competition's guardrail).
+Trades cbBTC (CBBTC) against USDC on 1-minute bars, replayed through the
+agent-fun/bars-replay/v1 protocol: the harness sends hello once, then one
+batch per closed bar, then done. This bot answers every batch with exactly
+one reply echoing its seq, carrying its orders. Orders decided on a batch
+fill at the next bar's open. Pure standard library, no vendor code.
 
-Strategy (designed and tuned on the frozen 24h dev window with an offline
-replay simulator, then walk-forward tested on 21 overlapping 4-hour blocks):
-  * MAIN (trend ride): a FLAT/LONG state machine. It enters LONG only on a
-    strong hourly signal -- a 60-bar Donchian breakout (close above the max
-    high of the prior 60 bars) with a 60-bar log-price slope t-statistic
-    above 2.0, a 60-bar return above 80 bps, and the close above EMA-60 --
-    then scales in $100 per bar while the slope t-stat stays above 1.0, up
-    to the full $1,000. It exits on a ratcheted 2% trailing stop (peak close
-    since entry) or after 240 bars held, scaling out $105 per bar. A 30-bar
-    cooldown follows every exit. While LONG it also rebalances: it trims
-    $105 when the price rises 0.5% above its anchor and adds $100 back when
-    it dips 0.5% below, at most once per 5 bars, keeping the position
-    between $300 and $1,000.
-  * FILLER (guardrail engine): while FLAT and under 20 filled trades, it
-    runs small EMA-20 mean-reversion probes -- buy $100 on a dip 5 bps below
-    EMA-20, scale in on further 5 bps dips (max $300), sell $105 tranches on
-    a 5 bps rip above EMA-20, age-out after 20 bars. These are the trades
-    that carry the 20-trade guardrail in quiet windows.
-  * TOP-UP: while FLAT and under 20 filled trades after bar 120, it runs
-    asymmetric probes -- buy $100 on a 5 bps dip below EMA-20, sell all on
-    a 15 bps rip or after 30 bars. It only pays the guardrail tax when the
-    trade count is actually short late in the window.
-
-Sells are sized at $105, not $100: a $100 sell floors to $99.9996 of value
-and is rejected whenever the fill bar opens a tick lower (below the $100
-minimum notional). The final tranche always sells the whole remaining
-position, which is exempt from the minimum.
-
-The bot is pure standard library, deterministic (no clock, no environment,
-no randomness; every decision is a pure function of the bars and the
-account the harness sent), and writes replies only to stdout.
-
-Protocol notes: amounts on the wire are u64 decimal strings; the reply to
-every batch echoes its seq and carries at most one order here (the caps
-allow 16). max_slippage_bps is 300 on every order. Orders decided on a
-batch fill at the next bar's open, so the account and fills a batch carries
-are the source of truth for cash, position and filled-trade count.
+Strategy v12b:
+- Main engine (FLAT/LONG state machine). Entry: 60-bar Donchian breakout
+  (close above the max high of the prior 60 bars) + slope t-stat over the
+  last 60 closes above 2.0 + 60-bar return above 80 bps + close above
+  EMA-60. Scale in $100 per bar while the t-stat stays above 1.0, up to a
+  $1,000 position. Exit on a ratcheted 2% trailing stop off the peak close
+  since entry, or a 240-bar max hold. No new main entry for 30 bars after
+  an exit (cooldown). Rebalance while LONG: trim a $105 tranche when the
+  close is 0.5% above the anchor, add $100 when it is 0.5% below it, at
+  least 5 bars apart, trimming only while the position is above $300 and
+  adding only while it is below $1,000. The anchor is the entry close,
+  then the close of the last rebalance action.
+- Filler f4 (FLAT only, while fewer than 20 trades are filled, from bar
+  30): EMA-20 +/-5 bps tranche probes. Buy $100 on a dip (close 5 bps
+  below EMA-20), scale in on further -5 bps dips up to a $300 position,
+  sell $105 tranches on +5 bps rips, age out after 20 bars (sell all).
+- Top-up probes (FLAT only, while fewer than 20 trades are filled, from
+  bar 120): buy $100 on -5 bps vs EMA-20, sell everything on +15 bps or
+  after 30 bars. They only pay the guardrail tax when the trade count is
+  actually short of 20.
+- Sell sizing: sells are sized at $105 a tranche, because a $100 sell
+  floors to $99.9996 and is rejected on any down-tick at the fill; the
+  final tranche sells the whole remaining position (emptying, so no
+  minimum-notional check applies). Buys are exactly $100, the minimum.
 """
 
 import json
 import math
 import sys
 
-PROTOCOL = "agent-fun/bars-replay/v1"
 SYMBOL = "CBBTC"
-MAX_SLIPPAGE_BPS = 300
 
-USDC = 1_000_000  # quote units per USDC (quote_scale 6)
-TRANCHE_USDC = 100  # every buy is $100 of notional
-TRANCHE = TRANCHE_USDC * USDC
-SELL_TRANCHE_USDC = 105  # sells sized $105 so the fill stays >= $100 min
-FULL_USDC = 1000  # full position size in USDC
-REBAL_FLOOR_USDC = 300  # rebalance never trims below $300 held
+BUY_USD = 100            # every buy spends exactly $100 (the minimum)
+SELL_USD = 105           # every sell tranche is sized at $105
+MAX_POS_USD = 1000       # main scale-in / rebalance ceiling
+MAX_SLIPPAGE_BPS = 100   # cap vs the latest close; 1-min sigma is ~6 bps
 
-# Main-entry gates (hour-scale trend, all must hold on the same bar).
-ENTRY_TSTAT = 2.0  # 60-bar log-price slope t-statistic
-ENTRY_RET_BPS = 80  # 60-bar return in basis points
-SCALEIN_TSTAT = 1.0  # keep scaling in while the slope t-stat stays above
-STOP_BPS = 200  # ratcheted trailing stop, basis points below the peak close
-MAX_HOLD_BARS = 240  # never hold longer than the race window
-COOLDOWN_BARS = 30  # bars to wait after an exit before a fresh entry
-REBAL_BPS = 50  # rebalance trim/add band in basis points
-REBAL_GAP_BARS = 5  # minimum bars between rebalance orders
-
-# Filler (EMA-20 mean-reversion probes, FLAT only, while trades < 20).
-FILLER_MIN_BARS = 30  # start probing once this many bars are seen
+DONCHIAN_N = 60
+TSTAT_N = 60
+EMA_FAST = 20
+EMA_SLOW = 60
+ENTRY_TSTAT = 2.0
+SCALE_TSTAT = 1.0
+ENTRY_RET_BPS = 80
+TRAIL_PCT = 0.02
+MAX_HOLD = 240
+COOLDOWN = 30
+REBAL_PCT = 0.005
+REBAL_GAP = 5
+REBAL_MIN_POS_USD = 300
+FILLER_START = 30
 FILLER_DIP_BPS = 5
 FILLER_RIP_BPS = 5
-FILLER_MAX_BUYS = 3  # at most $300 per probe (3 x $100 tranches)
-FILLER_MAX_AGE = 20  # bars before an open probe is closed outright
+FILLER_MAX_POS_USD = 300
+FILLER_AGE = 20
+TOPUP_START = 120
+TOPUP_EXIT_BPS = 15
+TOPUP_AGE = 30
+BUY_CASH_BUFFER_USD = 1  # keep $1 over the $100 buy for its 4 bps fee
 
-# Top-up (asymmetric probes, FLAT only, while trades < 20, late window).
-TOPUP_MIN_BARS = 120
-TOPUP_DIP_BPS = 5
-TOPUP_RIP_BPS = 15
-TOPUP_MAX_AGE = 30
 
-GUARDRAIL_TRADES = 20
+def ema_update(prev, price, n):
+    """One EMA step; seeds with the first price seen."""
+    if prev is None:
+        return price
+    k = 2.0 / (n + 1)
+    return prev + k * (price - prev)
+
+
+def slope_tstat(vals):
+    """t-statistic of the OLS slope of vals against 0..n-1.
+
+    Scale-invariant, so raw integer prices work as well as floats.
+    Returns 0.0 for a flat series and a large magnitude for a perfectly
+    linear one (zero residual variance with a non-zero slope).
+    """
+    n = len(vals)
+    if n < 3:
+        return 0.0
+    xbar = (n - 1) / 2.0
+    ybar = sum(vals) / n
+    sxx = 0.0
+    sxy = 0.0
+    for i, y in enumerate(vals):
+        dx = i - xbar
+        sxx += dx * dx
+        sxy += dx * (y - ybar)
+    if sxx == 0.0:
+        return 0.0
+    slope = sxy / sxx
+    a = ybar - slope * xbar
+    ss = 0.0
+    for i, y in enumerate(vals):
+        r = y - (a + slope * i)
+        ss += r * r
+    dof = n - 2
+    if dof <= 0:
+        return 0.0
+    s2 = ss / dof
+    if s2 <= 0.0:
+        if slope == 0.0:
+            return 0.0
+        return 1e9 if slope > 0 else -1e9
+    se = math.sqrt(s2 / sxx)
+    if se == 0.0:
+        return 0.0
+    return slope / se
 
 
 class Bot:
-    """One run of the strategy: protocol state plus the trading state machine."""
-
-    def __init__(self, hello):
-        self.hello = hello
+    def __init__(self):
         self.symbol = SYMBOL
         self.price_scale = 5
         self.qty_scale = 8
         self.quote_scale = 6
-        for s in hello.get("symbols", []):
-            if s.get("symbol") == SYMBOL:
-                self.price_scale = int(s["price_scale"])
-                self.qty_scale = int(s["qty_scale"])
-                break
-        cap = hello.get("capital", {})
-        self.quote_scale = int(cap.get("quote_scale", 6))
-        self.warmup_bars = int(hello.get("warmup_bars", 0) or 0)
+        self.warmup = 0
+        self.closes = []      # float close per CBBTC bar, raw price units
+        self.highs = []       # float high per CBBTC bar, raw price units
+        self.ema20 = None
+        self.ema60 = None
+        self.bar_n = -1       # 0-based index of the latest bar
+        self.mode = None      # None | "main" | "filler" | "topup"
+        self.entry_bar = 0
+        self.peak = 0.0       # peak close since the main entry
+        self.anchor = 0.0     # rebalance anchor price
+        self.last_rebal_bar = -10 ** 9
+        self.last_exit_bar = -10 ** 9
+        self.trades = 0       # filled orders reported by the harness
+        self.order_n = 0
+        self.probe_ref = 0.0  # price of the last probe action (buy/sell)
+        self.probe_age = 0    # bars since the probe's first buy
+        self.pos_qty = 0      # position qty, raw base units (from account)
+        self.pos_value = 0    # position value at the latest close, quote units
+        self.cash = 0         # cash, quote units
 
-        self.seq = -1
-        self.closes = []  # int closes, latest last
-        self.highs = []  # int highs, latest last
-        self.lows = []  # int lows, latest last
-        self.cash = 0  # quote units
-        self.qty = 0  # raw units held
-        self.trades = 0  # filled orders so far (from the fills arrays)
-        self._next_id = 1
+    @property
+    def scale_div(self):
+        # qty(raw) * price(raw) / 10**(price_scale + qty_scale - quote_scale)
+        # is the value in quote units.
+        return 10 ** (self.price_scale + self.qty_scale - self.quote_scale)
 
-        # State machine.
-        self.mode = "FLAT"  # FLAT | LONG | EXIT
-        self.held = 0  # bars held in the current LONG ride
-        self.cool = 0  # cooldown bars remaining after an exit
-        self.peak = 0  # highest close since entry (trailing-stop ratchet)
-        self.entry_px = 0  # close at entry
-        self.anchor = 0  # price anchor for rebalance trims/adds
-        self.last_reb = -10**9  # bar seq of the last rebalance order
-        # Filler probe.
-        self.f_open = False
-        self.f_age = 0
-        self.f_base = 0
-        self.f_buys = 0
-        # Top-up probe.
-        self.u_open = False
-        self.u_age = 0
+    def usd(self, dollars):
+        return dollars * (10 ** self.quote_scale)
 
-    # -- money helpers (all integer arithmetic, scales from hello) ----------
+    def value_quote(self, qty, price):
+        # Prices arrive as floats (closes are stored as floats); money math
+        # stays in integers, so coerce back to raw integer price units.
+        return qty * int(price) // self.scale_div
 
-    def value(self, qty, price):
-        """What qty is worth at price, in quote units (truncated)."""
-        return qty * price * 10 ** self.quote_scale // 10 ** (
-            self.qty_scale + self.price_scale
-        )
+    def qty_for(self, notional_quote, price):
+        price = int(price)
+        if price <= 0:
+            return 0
+        return notional_quote * self.scale_div // price
 
-    def qty_for_value(self, value_usdc, price):
-        """Raw qty worth value_usdc USDC at price (truncated)."""
-        return (
-            value_usdc
-            * USDC
-            * 10 ** (self.qty_scale + self.price_scale)
-            // (price * 10 ** self.quote_scale)
-        )
+    def next_id(self):
+        self.order_n += 1
+        return "o%d" % self.order_n
 
-    def _buy(self, notional):
-        cid = "o%d" % self._next_id
-        self._next_id += 1
-        return {
+    def can_buy(self):
+        return self.cash >= self.usd(BUY_USD + BUY_CASH_BUFFER_USD)
+
+    def buy(self, orders, notional):
+        orders.append({
             "side": "buy",
-            "client_id": cid,
+            "client_id": self.next_id(),
             "symbol": self.symbol,
             "notional_quote_units": str(notional),
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
+        })
 
-    def _sell(self, qty):
-        cid = "o%d" % self._next_id
-        self._next_id += 1
-        return {
+    def sell(self, orders, qty):
+        if qty <= 0:
+            return
+        orders.append({
             "side": "sell",
-            "client_id": cid,
+            "client_id": self.next_id(),
             "symbol": self.symbol,
             "qty": str(qty),
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
+        })
 
-    def _sell_tranche(self, price):
-        """One $105 sell tranche, or the whole position when it is small."""
-        have_usd = self.value(self.qty, price) // USDC
-        if have_usd <= SELL_TRANCHE_USDC:
-            return self._sell(self.qty) if self.qty > 0 else None
-        q = self.qty_for_value(SELL_TRANCHE_USDC, price)
-        q = min(q, self.qty)
-        return self._sell(q) if q > 0 else None
+    def sell_tranche(self, orders, price, target_usd):
+        """Sell about target_usd worth; sell everything when the position
+        is at or below the target, or when the remainder after the tranche
+        would fall under the $100 minimum notional (dust is not worth a
+        trade of its own)."""
+        if self.pos_qty <= 0:
+            return
+        target = self.usd(target_usd)
+        if self.pos_value <= target:
+            self.sell_all(orders)
+            return
+        qty = self.qty_for(target, price)
+        if qty >= self.pos_qty:
+            self.sell_all(orders)
+            return
+        remainder = self.pos_value - self.value_quote(qty, price)
+        if remainder < self.usd(BUY_USD):
+            self.sell_all(orders)
+            return
+        self.sell(orders, qty)
 
-    def _sell_all(self):
-        return self._sell(self.qty) if self.qty > 0 else None
+    def sell_all(self, orders):
+        if self.pos_qty > 0:
+            self.sell(orders, self.pos_qty)
 
-    # -- indicators (pure functions of the bar history) ----------------------
+    def on_hello(self, msg):
+        symbols = msg.get("symbols") or []
+        if symbols:
+            first = symbols[0]
+            self.symbol = first.get("symbol", SYMBOL)
+            self.price_scale = int(first.get("price_scale", 5))
+            self.qty_scale = int(first.get("qty_scale", 8))
+        capital = msg.get("capital") or {}
+        self.quote_scale = int(capital.get("quote_scale", 6))
+        warmup = msg.get("warmup_bars")
+        if isinstance(warmup, int) and warmup > 0:
+            self.warmup = warmup
 
-    def _ema(self, closes, span):
-        k = 2.0 / (span + 1)
-        e = closes[0]
-        for c in closes:
-            e = e + k * (c - e)
-        return e
-
-    def _slope_tstat(self, closes, n=60):
-        """OLS slope of log closes over the last n bars, over its std error."""
-        if len(closes) < n:
-            return None
-        ys = [math.log(c) for c in closes[-n:]]
-        mx = (n - 1) / 2.0
-        my = sum(ys) / n
-        sxx = sum((x - mx) ** 2 for x in range(n))
-        sxy = sum((x - mx) * (y - my) for x, y in zip(range(n), ys))
-        slope = sxy / sxx
-        sse = sum((y - (my + slope * (x - mx))) ** 2 for x, y in zip(range(n), ys))
-        if n <= 2 or sse <= 0:
-            return 0.0
-        se = math.sqrt(sse / (n - 2) / sxx)
-        return slope / se if se else 0.0
-
-    # -- the strategy: one decision per batch --------------------------------
-
-    def decide(self):
-        n = len(self.closes)
-        if n < 62:
-            return []
-        price = self.closes[-1]
-        t = self._slope_tstat(self.closes, 60)
-        ema60 = self._ema(self.closes, 60)
-        ema20 = self._ema(self.closes, 20)
-        hi = max(self.highs[-61:-1])
-        ret60 = (price / self.closes[-61] - 1.0) * 10000.0
-        if self.cool > 0:
-            self.cool -= 1
-
-        if self.mode == "LONG":
-            self.held += 1
-            if price > self.peak:
-                self.peak = price
-            stop_px = self.peak * (10000 - STOP_BPS) // 10000
-            if price < stop_px or self.held >= MAX_HOLD_BARS:
-                self.mode = "EXIT"
-            else:
-                have_usd = self.value(self.qty, price) // USDC
-                if (
-                    have_usd < FULL_USDC
-                    and self.cash >= TRANCHE
-                    and t is not None
-                    and t > SCALEIN_TSTAT
-                ):
-                    self.anchor = price
-                    return [self._buy(TRANCHE)]
-                if self.seq - self.last_reb >= REBAL_GAP_BARS:
-                    if (
-                        price > self.anchor * (10000 + REBAL_BPS) // 10000
-                        and have_usd > REBAL_FLOOR_USDC
-                    ):
-                        o = self._sell_tranche(price)
-                        if o is not None:
-                            self.anchor = price
-                            self.last_reb = self.seq
-                            return [o]
-                    if (
-                        price < self.anchor * (10000 - REBAL_BPS) // 10000
-                        and have_usd < FULL_USDC
-                        and self.cash >= TRANCHE
-                    ):
-                        self.anchor = price
-                        self.last_reb = self.seq
-                        return [self._buy(TRANCHE)]
-                return []
-
-        if self.mode == "EXIT":
-            if self.qty > 0:
-                have_usd = self.value(self.qty, price) // USDC
-                o = self._sell_tranche(price)
-                if have_usd <= SELL_TRANCHE_USDC:
-                    self.mode = "FLAT"
-                    self.cool = COOLDOWN_BARS
-                    self.held = 0
-                    self.peak = 0
-                    self.entry_px = 0
-                return [o] if o is not None else []
-            self.mode = "FLAT"
-            self.cool = COOLDOWN_BARS
-            self.held = 0
-            self.peak = 0
-            self.entry_px = 0
-            # fall through to the FLAT logic below
-
-        # FLAT: the strict hourly trend entry.
-        if (
-            self.cool <= 0
-            and t is not None
-            and t > ENTRY_TSTAT
-            and ret60 > ENTRY_RET_BPS
-            and price > hi
-            and price > ema60
-        ):
-            if self.cash >= TRANCHE:
-                self.mode = "LONG"
-                self.held = 0
-                self.peak = price
-                self.entry_px = price
-                self.anchor = price
-                self.last_reb = self.seq
-                return [self._buy(TRANCHE)]
-            # cash short: fall through to the filler below
-
-        # FLAT: guardrail trades while under 20 filled orders.
-        if self.trades < GUARDRAIL_TRADES and n >= FILLER_MIN_BARS:
-            # Top-up: asymmetric probes, only late in the window.
-            if n > TOPUP_MIN_BARS:
-                if not self.u_open and price < ema20 * (1 - TOPUP_DIP_BPS / 10000.0):
-                    if self.cash >= TRANCHE:
-                        self.u_open = True
-                        self.u_age = 0
-                        return [self._buy(TRANCHE)]
-                elif self.u_open:
-                    self.u_age += 1
-                    if (
-                        price > ema20 * (1 + TOPUP_RIP_BPS / 10000.0)
-                        or self.u_age >= TOPUP_MAX_AGE
-                    ):
-                        self.u_open = False
-                        o = self._sell_all()
-                        return [o] if o is not None else []
-            # Filler: EMA-20 mean-reversion probes in $100 tranches.
-            if not self.f_open and price < ema20 * (1 - FILLER_DIP_BPS / 10000.0):
-                if self.cash >= TRANCHE:
-                    self.f_open = True
-                    self.f_age = 0
-                    self.f_base = price
-                    self.f_buys = 1
-                    return [self._buy(TRANCHE)]
-            elif self.f_open:
-                self.f_age += 1
-                have_usd = self.value(self.qty, price) // USDC
-                if (
-                    self.f_buys < FILLER_MAX_BUYS
-                    and price < self.f_base * (1 - FILLER_DIP_BPS / 10000.0)
-                    and self.cash >= TRANCHE
-                ):
-                    self.f_base = price
-                    self.f_buys += 1
-                    return [self._buy(TRANCHE)]
-                elif price > ema20 * (1 + FILLER_RIP_BPS / 10000.0) and self.qty > 0:
-                    o = self._sell_tranche(price)
-                    if have_usd <= SELL_TRANCHE_USDC:
-                        self.f_open = False
-                    return [o] if o is not None else []
-                elif self.f_age >= FILLER_MAX_AGE:
-                    self.f_open = False
-                    o = self._sell_all()
-                    return [o] if o is not None else []
-        return []
-
-    # -- protocol: fold one batch in, decide, reply ---------------------------
-
-    def on_batch(self, batch):
-        self.seq = int(batch["seq"])
-        for f in batch.get("fills", []):
+    def on_batch(self, msg):
+        seq = msg["seq"]
+        # Fills of the previous batch's orders: count our filled orders.
+        # The harness's own flatten closes (client ids starting with "_")
+        # are not our trades.
+        for f in msg.get("fills") or []:
             if f.get("status") == "filled":
-                self.trades += 1
-        acc = batch["account"]
-        self.cash = int(acc["cash_quote_units"])
-        self.qty = 0
-        for p in acc.get("positions", []):
-            if p["symbol"] == self.symbol:
-                self.qty = int(p["qty"])
+                cid = str(f.get("client_id", ""))
+                if not cid.startswith("_"):
+                    self.trades += 1
+        # Account is authoritative for cash and position.
+        acct = msg.get("account") or {}
+        self.cash = int(acct.get("cash_quote_units", "0"))
+        self.pos_qty = 0
+        for p in acct.get("positions") or []:
+            if p.get("symbol") == self.symbol:
+                self.pos_qty = int(p.get("qty", "0"))
+                break
+        orders = []
         bar = None
-        for b in batch.get("bars", []):
-            if b["symbol"] == self.symbol:
+        for b in msg.get("bars") or []:
+            if b.get("symbol") == self.symbol:
                 bar = b
                 break
-        if bar is None:
-            return []  # no bar for our symbol this minute: no decision
-        self.closes.append(int(bar["c"]))
-        self.highs.append(int(bar["h"]))
-        self.lows.append(int(bar["l"]))
-        if self.seq < self.warmup_bars:
-            return []  # warm-up bars build history; trading is closed
-        return self.decide()
+        if bar is not None:
+            close = float(int(bar["c"]))
+            high = float(int(bar["h"]))
+            self.closes.append(close)
+            self.highs.append(high)
+            self.bar_n = len(self.closes) - 1
+            self.ema20 = ema_update(self.ema20, close, EMA_FAST)
+            self.ema60 = ema_update(self.ema60, close, EMA_SLOW)
+            self.pos_value = (
+                self.value_quote(self.pos_qty, int(bar["c"]))
+                if self.pos_qty > 0 else 0
+            )
+            # Reconcile: no position means flat, whatever the mode said
+            # (an entry buy that was rejected, a probe that just sold out).
+            if self.pos_qty <= 0:
+                self.mode = None
+                self.probe_age = 0
+            elif self.mode in ("filler", "topup"):
+                self.probe_age += 1
+            orders = self.decide(close)
+        return {"type": "reply", "seq": seq, "orders": orders}
+
+    def decide(self, close):
+        orders = []
+        if self.bar_n < self.warmup:
+            return orders
+        n = len(self.closes)
+        tstat = slope_tstat(self.closes[-TSTAT_N:]) if n >= TSTAT_N else 0.0
+
+        if self.mode is None:
+            # ---- FLAT: probes first, then the main entry ----
+            dip = close <= self.ema20 * (1.0 - FILLER_DIP_BPS / 10000.0)
+            if self.trades < 20 and dip:
+                if self.bar_n >= TOPUP_START:
+                    # Top-up probe from bar 120: bigger target, longer age.
+                    if self.can_buy():
+                        self.buy(orders, self.usd(BUY_USD))
+                        self.mode = "topup"
+                        self.probe_ref = close
+                        self.probe_age = 0
+                        self.entry_bar = self.bar_n
+                    return orders
+                if self.bar_n >= FILLER_START:
+                    if self.can_buy():
+                        self.buy(orders, self.usd(BUY_USD))
+                        self.mode = "filler"
+                        self.probe_ref = close
+                        self.probe_age = 0
+                        self.entry_bar = self.bar_n
+                    return orders
+            # Main entry: Donchian breakout + trend + return, after cooldown.
+            if n >= DONCHIAN_N + 1 and self.bar_n - self.last_exit_bar >= COOLDOWN:
+                donchian = max(self.highs[-(DONCHIAN_N + 1):-1])
+                ret60 = close / self.closes[-(DONCHIAN_N + 1)] - 1.0
+                if (close > donchian
+                        and tstat > ENTRY_TSTAT
+                        and ret60 > ENTRY_RET_BPS / 10000.0
+                        and close > self.ema60):
+                    if self.can_buy():
+                        self.buy(orders, self.usd(BUY_USD))
+                        self.mode = "main"
+                        self.entry_bar = self.bar_n
+                        self.peak = close
+                        self.anchor = close
+                        self.last_rebal_bar = self.bar_n
+            return orders
+
+        if self.mode == "main":
+            if close > self.peak:
+                self.peak = close
+            # Exits: ratcheted trailing stop, or the max hold.
+            if (close < self.peak * (1.0 - TRAIL_PCT)
+                    or self.bar_n - self.entry_bar >= MAX_HOLD):
+                self.sell_all(orders)
+                self.mode = None
+                self.last_exit_bar = self.bar_n
+                return orders
+            # Rebalance overlay: one rebalance action per bar at most. A
+            # trim banks a +0.5% move; the trend scale-in below still runs
+            # on a trim bar so the position is not bled down while the
+            # trend holds. A rebalance add already buys $100, so no second
+            # buy follows it on the same bar.
+            added = False
+            if self.bar_n - self.last_rebal_bar >= REBAL_GAP:
+                if (close >= self.anchor * (1.0 + REBAL_PCT)
+                        and self.pos_value > self.usd(REBAL_MIN_POS_USD)):
+                    self.sell_tranche(orders, close, SELL_USD)
+                    self.anchor = close
+                    self.last_rebal_bar = self.bar_n
+                elif (close <= self.anchor * (1.0 - REBAL_PCT)
+                        and self.pos_value < self.usd(MAX_POS_USD)
+                        and self.can_buy()):
+                    self.buy(orders, self.usd(BUY_USD))
+                    self.anchor = close
+                    self.last_rebal_bar = self.bar_n
+                    added = True
+            # Scale in $100 a bar while the trend t-stat holds.
+            if (not added and tstat > SCALE_TSTAT
+                    and self.pos_value < self.usd(MAX_POS_USD)
+                    and self.can_buy()):
+                self.buy(orders, self.usd(BUY_USD))
+            return orders
+
+        if self.mode == "filler":
+            if self.probe_age >= FILLER_AGE:
+                self.sell_all(orders)
+                self.mode = None
+                return orders
+            if (close <= self.probe_ref * (1.0 - FILLER_DIP_BPS / 10000.0)
+                    and self.pos_value < self.usd(FILLER_MAX_POS_USD)
+                    and self.can_buy()):
+                self.buy(orders, self.usd(BUY_USD))
+                self.probe_ref = close
+                return orders
+            if close >= self.probe_ref * (1.0 + FILLER_RIP_BPS / 10000.0):
+                self.sell_tranche(orders, close, SELL_USD)
+                self.probe_ref = close
+                return orders
+            return orders
+
+        if self.mode == "topup":
+            if (close >= self.probe_ref * (1.0 + TOPUP_EXIT_BPS / 10000.0)
+                    or self.probe_age >= TOPUP_AGE):
+                self.sell_all(orders)
+                self.mode = None
+                return orders
+            return orders
+
+        return orders
 
 
 def main():
+    bot = Bot()
     out = sys.stdout
-    bot = None
-    src = sys.stdin.buffer
-    while True:
-        raw = src.readline()
-        if not raw:
-            sys.stderr.write("input ended before done\n")
-            return 1
-        line = raw.strip()
+    for line in sys.stdin:
+        line = line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
         except ValueError:
-            sys.stderr.write("input line is not JSON\n")
-            return 1
-        kind = msg.get("type") if isinstance(msg, dict) else None
-        if kind == "hello":
-            if msg.get("protocol") != PROTOCOL:
-                sys.stderr.write("harness speaks another protocol\n")
-                return 1
-            bot = Bot(msg)
-        elif kind == "batch":
-            if bot is None:
-                sys.stderr.write("batch before hello\n")
-                return 1
-            orders = bot.on_batch(msg)
-            text = json.dumps(
-                {"type": "reply", "seq": int(msg["seq"]), "orders": orders},
-                separators=(",", ":"),
-            )
-            out.write(text + "\n")
+            continue
+        mtype = msg.get("type")
+        if mtype == "hello":
+            bot.on_hello(msg)
+        elif mtype == "batch":
+            reply = bot.on_batch(msg)
+            out.write(json.dumps(reply) + "\n")
             out.flush()
-        elif kind == "done":
-            return 0
-        else:
-            sys.stderr.write("unknown message type\n")
-            return 1
+        elif mtype == "done":
+            break
+        # Any other message type is ignored: the harness only sends
+        # hello, batch and done on this protocol.
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
